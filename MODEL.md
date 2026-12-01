@@ -321,8 +321,14 @@ correct/incorrect count (overall and per league) is shown on the site above the 
   eat the credits the moneyline odds need. Kalshi needs no credits.
 - **Grading**: from ESPN box scores once final; win if actual > line. DNP or ungraded after 4
   days = void. Record shown as W-L and profit at $100 per pick at the DK price.
-- **Not modeled**: opponent defense/pace, teammates' absences boosting usage, back-to-backs,
-  blowouts.
+- **Teammate absences** (added 2026-11-30, `absence_boost`): players listed Out/IR/Doubtful/suspended
+  who have played this season leave their per-game minutes, points, rebounds and assists behind,
+  weighted by their games played / the team's most games played (their absences are already in
+  teammates' averages). 75% of that (`ABSENCE_RECOVERY`) goes to healthy teammates in proportion to
+  their own share of each stat, capped at 1.4x (`MAX_ABSENCE_BOOST`); minutes capped at 40. Added
+  after the model picked SA unders (Castle under 6.5 REB) with Wembanyama and Harper out.
+  Untuned: revisit `ABSENCE_RECOVERY` once ~50 picks with absences are graded.
+- **Not modeled**: opponent defense/pace, back-to-backs.
 
 ## Data sources
 
