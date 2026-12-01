@@ -73,6 +73,14 @@ BLOWOUT_FREE_MARGIN = 5.0
 BLOWOUT_MAX_MARGIN = 20.0
 BLOWOUT_MIN_SHIFT = 0.008
 EXCLUDED_STATUSES = {"out", "injured reserve", "doubtful", "questionable", "day-to-day"}
+# Teammate absences (added 2026-11-30): a player who's Out/IR/Doubtful/suspended leaves his
+# per-game production behind. Weighted by his share of the team's games (his absences are
+# already in teammates' averages), ABSENCE_RECOVERY of it goes to healthy teammates in
+# proportion to their own production of that stat, capped at MAX_ABSENCE_BOOST.
+ABSENT_STATUSES = {"out", "injured reserve", "doubtful", "suspension"}
+ABSENCE_RECOVERY = 0.75
+MAX_ABSENCE_BOOST = 1.4
+MAX_MINUTES = 40.0
 
 
 def ensure_tables(conn):
@@ -210,6 +218,24 @@ def expected_margin(game):
     return abs(statistics.NormalDist(0, NBA_MARGIN_SD).inv_cdf(p))
 
 
+def absence_boost(healthy, absent):
+    """healthy, absent: lists of (team, games played, {"MIN"/"PTS"/"REB"/"AST": per game}).
+    Returns {(team, stat): multiplier} for healthy players' projections."""
+    max_gp = {}
+    for team, gp, _ in healthy + absent:
+        max_gp[team] = max(max_gp.get(team, 0), gp)
+    lost, have = {}, {}
+    for team, gp, proj in absent:
+        w = gp / max_gp[team] if max_gp[team] else 0
+        for s in ("MIN", "PTS", "REB", "AST"):
+            lost[(team, s)] = lost.get((team, s), 0) + w * proj[s]
+    for team, _, proj in healthy:
+        for s in ("MIN", "PTS", "REB", "AST"):
+            have[(team, s)] = have.get((team, s), 0) + proj[s]
+    return {k: min(1 + ABSENCE_RECOVERY * lost.get(k, 0) / v, MAX_ABSENCE_BOOST)
+            for k, v in have.items() if v > 0}
+
+
 def blowout_factor(minutes, margin):
     """Multiplier on a player's projected minutes (and so stats) for the expected margin."""
     excess = min(max(margin - BLOWOUT_FREE_MARGIN, 0), BLOWOUT_MAX_MARGIN - BLOWOUT_FREE_MARGIN)
@@ -341,20 +367,32 @@ def run(conn, games, season_year, now_et, odds_key, warnings):
             continue
         injured = {norm_name(i["name"]) for i in g["home_injuries"] + g["away_injuries"]
                    if (i.get("status") or "").lower() in EXCLUDED_STATUSES}
-        roster = []
+        absent_names = {norm_name(i["name"]) for i in g["home_injuries"] + g["away_injuries"]
+                        if (i.get("status") or "").lower() in ABSENT_STATUSES}
+        roster, absent = [], []
         for side in ("home", "away"):
             for p in espn.get_team_roster("NBA", g[f"{side}_team_id"]) or []:
-                if norm_name(p["name"]) not in injured:
+                n = norm_name(p["name"])
+                if n not in injured:
                     roster.append({**p, "team": g[f"{side}_abbr"]})
+                elif n in absent_names:
+                    absent.append({**p, "team": g[f"{side}_abbr"]})
         with ThreadPoolExecutor(8) as ex:
-            avgs = list(ex.map(lambda p: espn.get_nba_season_averages(p["athlete_id"]), roster))
+            avgs = list(ex.map(lambda p: espn.get_nba_season_averages(p["athlete_id"]), roster + absent))
+        season = [(p, a, project(a, season_year) if a else None) for p, a in zip(roster + absent, avgs)]
+        rows = [(p["team"], a[season_year]["gp"], {"MIN": pr[0], **pr[1]}) if pr else None
+                for p, a, pr in season]
+        boost = absence_boost([r for r in rows[:len(roster)] if r], [r for r in rows[len(roster):] if r])
         margin = expected_margin(g)
         players = []
-        for p, a in zip(roster, avgs):
-            proj = project(a, season_year) if a else None
+        for p, a, proj in season[:len(roster)]:
             if proj:
-                f = blowout_factor(proj[0], margin)
-                players.append({**p, "min": proj[0] * f, "proj": {k: v * f for k, v in proj[1].items()}})
+                b = {s: boost.get((p["team"], s), 1.0) for s in ("MIN", "PTS", "REB", "AST")}
+                mins = min(proj[0] * b["MIN"], max(MAX_MINUTES, proj[0]))
+                f = blowout_factor(mins, margin)
+                stats = {s: proj[1][s] * b[s] * f for s in ("PTS", "REB", "AST")}
+                stats["PRA"] = sum(stats.values())
+                players.append({**p, "min": mins * f, "proj": stats})
         players.sort(key=lambda p: -p["min"])
         matchup = f"{g['away_abbr']} @ {g['home_abbr']}"
 
